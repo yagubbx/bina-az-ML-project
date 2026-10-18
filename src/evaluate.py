@@ -10,39 +10,28 @@ from __future__ import annotations
 import numpy as np
 
 
+def _pair(y, prediction):
+    """Validate a (truth, prediction/score) pair: matching, nonempty, finite 1D arrays."""
+    y, prediction = np.asarray(y), np.asarray(prediction)
+    if y.ndim != 1 or y.size == 0 or prediction.shape != y.shape:
+        raise ValueError("Expected matching, nonempty 1D arrays.")
+    if not np.isfinite(y).all() or not np.isfinite(prediction).all():
+        raise ValueError("Metric inputs must be finite.")
+    return y, prediction
+
+
 # --- Regression (Task A: price) --------------------------------------------
 def rmse(y_true, y_pred) -> float:
-    def _pair(y, prediction):
-        y, prediction = np.asarray(y), np.asarray(prediction)
-        if y.ndim != 1 or y.size == 0 or prediction.shape != y.shape:
-            raise ValueError("Expected matching, nonempty 1D arrays.")
-        if not np.isfinite(y).all() or not np.isfinite(prediction).all():
-            raise ValueError("Metric inputs must be finite.")
-        return y, prediction
     y, p = _pair(y_true, y_pred)
     return float(np.sqrt(np.mean((y - p) ** 2)))
 
 
 def mae(y_true, y_pred) -> float:
-    def _pair(y, prediction):
-        y, prediction = np.asarray(y), np.asarray(prediction)
-        if y.ndim != 1 or y.size == 0 or prediction.shape != y.shape:
-            raise ValueError("Expected matching, nonempty 1D arrays.")
-        if not np.isfinite(y).all() or not np.isfinite(prediction).all():
-            raise ValueError("Metric inputs must be finite.")
-        return y, prediction
     y, p = _pair(y_true, y_pred)
     return float(np.mean(np.abs(y - p)))
 
 
 def r2(y_true, y_pred) -> float:
-    def _pair(y, prediction):
-        y, prediction = np.asarray(y), np.asarray(prediction)
-        if y.ndim != 1 or y.size == 0 or prediction.shape != y.shape:
-            raise ValueError("Expected matching, nonempty 1D arrays.")
-        if not np.isfinite(y).all() or not np.isfinite(prediction).all():
-            raise ValueError("Metric inputs must be finite.")
-        return y, prediction
     y, p = _pair(y_true, y_pred)
     if len(y) < 2:
         return float('nan')
@@ -53,13 +42,6 @@ def r2(y_true, y_pred) -> float:
 # --- Classification (Task B: price tier) -----------------------------------
 def confusion_matrix(y_true, y_pred):
     """Return the 2x2 matrix [[TN, FP], [FN, TP]]."""
-    def _pair(y, prediction):
-        y, prediction = np.asarray(y), np.asarray(prediction)
-        if y.ndim != 1 or y.size == 0 or prediction.shape != y.shape:
-            raise ValueError("Expected matching, nonempty 1D arrays.")
-        if not np.isfinite(y).all() or not np.isfinite(prediction).all():
-            raise ValueError("Metric inputs must be finite.")
-        return y, prediction
     y, p = _pair(y_true, y_pred)
     if not np.isin(y, [0, 1]).all() or not np.isin(p, [0, 1]).all():
         raise ValueError('Confusion matrix expects binary 0/1 labels.')
@@ -80,13 +62,6 @@ def roc_auc(y_true, scores) -> float:
     AUC from decision scores (e.g. SVM margins or tree probabilities).
     Rank-based (Mann-Whitney) computation is fine.
     """
-    def _pair(y, prediction):
-        y, prediction = np.asarray(y), np.asarray(prediction)
-        if y.ndim != 1 or y.size == 0 or prediction.shape != y.shape:
-            raise ValueError("Expected matching, nonempty 1D arrays.")
-        if not np.isfinite(y).all() or not np.isfinite(prediction).all():
-            raise ValueError("Metric inputs must be finite.")
-        return y, prediction
     y, scores = _pair(y_true, scores)
     if not np.isin(y, [0, 1]).all():
         raise ValueError('ROC AUC expects binary labels.')
