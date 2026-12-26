@@ -89,6 +89,51 @@ def main() -> None:
             heldout.attrs["preprocessing"] = self.state_
             return data_prep.make_features(heldout)[0]
 
+    class PriceTarget:
+        """Learn a size adjustment and a separate label-quality check on training rows."""
+
+        def __init__(self, train):
+            area = train.groupby("category").area
+            self.median = area.median()
+            self.lower = area.quantile(.005)
+            self.upper = area.quantile(.995)
+
+            log_rate = np.log(train.price / train.area)
+            center = log_rate.groupby(train.category).median()
+            deviations = (log_rate - train.category.map(center)).abs()
+            scale = 1.4826 * deviations.groupby(train.category).median()
+            # Skip small or constant groups. A missing area is not evidence of a bad price.
+            valid = (area.count() >= 30) & (scale > 0)
+            self.center = center[valid]
+            self.limit = 6 * scale[valid]
+            prices = train[~self.flagged(train)].groupby("category").price
+            self.minimum = prices.min()
+            self.maximum = prices.max()
+
+        def flagged(self, frame):
+            """Requires observed prices. Never use this mask as a prediction feature."""
+            log_rate = np.log(frame.price / frame.area)
+            gap = (log_rate - frame.category.map(self.center)).abs()
+            return (gap > frame.category.map(self.limit)).to_numpy()
+
+        def offset(self, frame):
+            """Use only property type and area at prediction time."""
+            category = frame.category
+            area = frame.area.clip(category.map(self.lower), category.map(self.upper))
+            return np.log(area / category.map(self.median)).fillna(0).to_numpy()
+
+        def training_data(self, frame, X):
+            keep = ~self.flagged(frame)
+            adjusted = np.log(frame.price.to_numpy()) - self.offset(frame)
+            return X[keep], adjusted[keep]
+
+        def predict(self, tree, frame, X):
+            # Undo the size adjustment without extrapolating outside training prices.
+            estimate = np.exp(tree.predict(X) + self.offset(frame))
+            low = frame.category.map(self.minimum).fillna(self.minimum.min())
+            high = frame.category.map(self.maximum).fillna(self.maximum.max())
+            return np.clip(estimate, low.to_numpy(), high.to_numpy())
+
     def train_svm(X, y, params):
         params = params.copy()
         epochs = params.pop("epochs")
@@ -150,8 +195,11 @@ def main() -> None:
             yield np.setdiff1d(all_ids, held), held
 
     def regression_metrics(y, p):
-        return {"rmse": evaluate.rmse(y, p), "mae": evaluate.mae(y, p), "r2": evaluate.r2(y, p),
-                "log_rmse": evaluate.rmse(np.log(y), np.log(np.maximum(p, 1e-12)))}
+        log_y, log_p = np.log(y), np.log(np.maximum(p, 1e-12))
+        return {"mse": float(np.mean((y - p) ** 2)), "rmse": evaluate.rmse(y, p),
+                "mae": evaluate.mae(y, p), "median_ae": float(np.median(np.abs(y - p))),
+                "r2": evaluate.r2(y, p), "log_rmse": evaluate.rmse(log_y, log_p),
+                "log_r2": evaluate.r2(log_y, log_p)}
 
     def classification_metrics(y, p, scores):
         precision, recall, f1 = evaluate.precision_recall_f1(y, p)
@@ -200,6 +248,8 @@ def main() -> None:
 
     def tune(train, validation, threshold, quick=False):
         prep, X, Xv, y, yv, labels, labels_v = prepare(train, validation, threshold)
+        price = PriceTarget(train)
+        Xr, yr = price.training_data(train, X)
         rows, selected = [], {}
         depths = [3, 6] if quick else [3, 6, 10]
         leaves = [5, 20]
@@ -209,13 +259,14 @@ def main() -> None:
             for criterion, depth, leaf in product(criteria, task_depths, leaves):
                 params = dict(criterion=criterion, max_depth=depth, min_samples_leaf=leaf)
                 tree = DecisionTree(task=task, **params)
-                target = np.log(y) if task == "regression" else labels
                 started = perf_counter()
-                tree.fit(X, target)
                 if task == "regression":
-                    train_score = regression_metrics(y, np.exp(tree.predict(X)))["log_rmse"]
-                    val_score = regression_metrics(yv, np.exp(tree.predict(Xv)))["log_rmse"]
+                    tree.fit(Xr, yr)
+                    fitted = price.predict(tree, train, X)
+                    train_score = evaluate.rmse(np.log(y), np.log(fitted))
+                    val_score = evaluate.rmse(np.log(yv), np.log(price.predict(tree, validation, Xv)))
                 else:
+                    tree.fit(X, labels)
                     train_score = classification_metrics(labels, tree.predict(X), tree.predict_proba(X)[:, 1])["f1"]
                     val_score = classification_metrics(labels_v, tree.predict(Xv), tree.predict_proba(Xv)[:, 1])["f1"]
                 rows.append(dict(model=f"tree_{task}", **params, train_score=train_score,
@@ -255,8 +306,9 @@ def main() -> None:
         return selected, pd.DataFrame(rows)
 
     def fit_models(train, threshold, selected):
-        """Fit every model on the same training rows; do not inspect test data."""
+        """Refit the price rules for each fold and match rows within each task."""
         prep = Preprocessor().fit(train)
+        prep.price = PriceTarget(train)
         X = prep.transform(train)
         y = train.price.to_numpy()
         labels, _ = make_tier_label(y, threshold)
@@ -266,13 +318,15 @@ def main() -> None:
             own = DecisionTree(task=task, **params)
             sklearn_params = {**params, "random_state": SEED}
             if task == "regression":
+                features, target = prep.price.training_data(train, X)
                 sklearn_params["criterion"] = "squared_error"
                 baseline = DecisionTreeRegressor(**sklearn_params)
             else:
+                features, target = X, labels
                 baseline = DecisionTreeClassifier(**sklearn_params)
             for prefix, model in [("scratch", own), ("sklearn", baseline)]:
                 start = perf_counter()
-                model.fit(X, np.log(y) if task == "regression" else labels)
+                model.fit(features, target)
                 runs[f"{prefix}_tree_{task}"] = dict(model=model, task=task, fit_seconds=perf_counter() - start)
 
         for kind in ["linear", "rff"]:
@@ -306,7 +360,7 @@ def main() -> None:
             model = run["model"]
             start = perf_counter()
             if run["task"] == "regression":
-                pred = np.exp(model.predict(X))
+                pred = prep.price.predict(model, heldout, X)
                 scores = None
             else:
                 pred = model.predict(X)
@@ -333,6 +387,27 @@ def main() -> None:
             rows.append(metrics)
             print(f"  Cross-validation fold {fold}/{n_splits} complete", flush=True)
         return pd.concat(rows, ignore_index=True)
+
+    def regression_audit(train, test, prep, predictions, constants):
+        """Compare both versions on identical rows, before and after the label screen."""
+        previous = DecisionTree(task="regression", criterion="mse", max_depth=18, min_samples_leaf=20)
+        previous.fit(prep.transform(train), np.log(train.price.to_numpy()))
+        y = test.price.to_numpy()
+        estimates = {"previous_tree": np.exp(previous.predict(prep.transform(test)))}
+        estimates.update({k: p for k, p in predictions.items() if "regression" in k})
+        estimates.update({k: np.full(len(y), value) for k, value in constants.items()})
+        flagged = prep.price.flagged(test)
+        rows = []
+        for name, pred in estimates.items():
+            squared = (y - pred) ** 2
+            for sample, mask in [("full", np.ones(len(y), dtype=bool)), ("screened", ~flagged)]:
+                if not mask.any():
+                    continue
+                errors = squared[mask]
+                share = errors.max() / errors.sum() if errors.sum() else 0.
+                rows.append(dict(model=name, sample=sample, n=int(mask.sum()),
+                                 largest_error_share=share, **regression_metrics(y[mask], pred[mask])))
+        return pd.DataFrame(rows)
 
     def error_analysis(train, test, predictions, threshold):
         """Aggregate errors only; do not export addresses, names or listing records."""
@@ -444,7 +519,11 @@ def main() -> None:
         axes[0].set(title="Full training objective by epoch", xlabel="Epoch", ylabel="Regularized hinge objective", yscale="log")
         axes[0].legend()
         pred = predictions["scratch_tree_regression"]
-        axes[1].scatter(np.log(test.price), np.log(pred), s=4, alpha=.15)
+        flagged = prep.price.flagged(test)
+        axes[1].scatter(np.log(test.price[~flagged]), np.log(pred[~flagged]), s=4, alpha=.15)
+        axes[1].scatter(np.log(test.price[flagged]), np.log(pred[flagged]), s=24, marker="x",
+                        color="#ba481c", label=f"Flagged for review ({flagged.sum()})")
+        axes[1].legend(loc="upper left")
         limits = [min(np.log(test.price).min(), np.log(pred).min()), max(np.log(test.price).max(), np.log(pred).max())]
         axes[1].plot(limits, limits, "k--")
         axes[1].set(title="Tree predictions on held-out listings", xlabel="Actual log price", ylabel="Predicted log price")
@@ -528,7 +607,8 @@ def main() -> None:
         print("[3/7] Three-fold cross-validation on the training partition", flush=True)
         cv = cross_validate(train, selected)
         cv.to_csv(output / "cv_folds.csv", index=False)
-        metric_cols = ["rmse", "mae", "r2", "log_rmse", "precision", "recall", "f1", "roc_auc"]
+        metric_cols = ["mse", "rmse", "mae", "median_ae", "r2", "log_rmse", "log_r2",
+                       "precision", "recall", "f1", "roc_auc"]
         summary = cv.groupby("model")[metric_cols].agg(["mean", "std"])
         summary.columns = [f"{metric}_{stat}" for metric, stat in summary.columns]
         summary.to_csv(output / "cv_summary.csv")
@@ -551,6 +631,14 @@ def main() -> None:
         print("  Constant regression baselines (fitted on training prices):", flush=True)
         print(baselines.round(4).to_string(index=False), flush=True)
         print("[5/7] Error analysis and model diagnostics", flush=True)
+        comparison = regression_audit(train, test, prep, predictions, constants)
+        comparison.to_csv(output / "regression_audit.csv", index=False)
+        counts = {name: int(prep.price.flagged(part).sum()) for name, part in
+                  [("train", train), ("validation", validation), ("test", test)]}
+        print(f"  Price flags by split: {counts}. Only regression training excludes flags.")
+        print("  Full test and secondary label-based sensitivity analysis (AZN):")
+        print(comparison[["model", "sample", "n", "rmse", "mae", "median_ae", "r2",
+                          "log_rmse", "log_r2"]].round(4).to_string(index=False))
         error_analysis(train, test, predictions, threshold).to_csv(output / "error_analysis.csv", index=False)
         model_diagnostics(prep, runs, test, predictions, threshold, figures)
         boundary_sensitivity(train, threshold, figures).to_csv(output / "boundary_sensitivity.csv", index=False)
@@ -582,6 +670,7 @@ def main() -> None:
                         clean_rows_before_sampling=audit["clean_rows"], rows_used=len(frame),
                         split_sizes=dict(train=len(train), validation=len(validation), test=len(test)),
                         tier_threshold_azn=threshold, feature_count=len(prep.feature_names_),
+                        price_flags=counts, regression_train_rows=len(train) - counts["train"],
                         python=platform.python_version(), platform=platform.platform(),
                         versions={name: version(name) for name in ["numpy", "pandas", "matplotlib", "scikit-learn", "scipy", "threadpoolctl"]},
                         elapsed_seconds=perf_counter() - started, svm=diagnostics,
@@ -590,7 +679,12 @@ def main() -> None:
                             "Train/validation/test share no listing URLs after cleaning.",
                             "Train-only 1%/99% predictor clipping, imputation and categorical vocabulary.",
                             "Unknown categorical values map to all-zero indicators.",
-                            "Regression models learn natural log price; predictions are exponentiated without bias correction.",
+                            "Regression fits log price minus log relative area, then restores the offset before exponentiating.",
+                            "Area is bounded at training category quantiles 0.005 and 0.995 and divided by category median.",
+                            "Predicted prices stay within the unflagged training range by category, with global fallback.",
+                            "Flag log price per square metre beyond six scaled MADs in training categories with 30+ areas.",
+                            "Only regression fitting excludes flags. Validation, CV and main test metrics use all held-out rows.",
+                            "Screened test metrics require observed prices and are a secondary sensitivity analysis only.",
                             "Regression selection minimizes validation log RMSE; classification selection maximizes validation F1.",
                             "Revision expands regression depth and RFF bandwidth/dimension/epoch candidates using validation only.",
                             "The historical test results were already observed before this revision; this is not a fresh blind test.",
@@ -662,6 +756,27 @@ def main() -> None:
         va["location"] = "unseen"
         assert prep.transform(va)[:, 0].max() == prep.state_["upper"][0]
         assert "unseen" not in prep.state_["categories"]["location"]
+        sample = pd.DataFrame({"category": "flat", "area": 100., "price": np.linspace(80000, 120000, 40)})
+        price = PriceTarget(sample)
+        cases = pd.DataFrame({"category": ["flat"] * 5 + ["other"],
+                              "area": [100., 100., 100., 5000., np.nan, 100.],
+                              "price": [100000., 1., 600000000., 5000000., 100000., 1.]})
+        np.testing.assert_array_equal(price.flagged(cases), [False, True, True, False, False, False])
+        np.testing.assert_allclose(price.offset(cases.drop(columns="price")), 0.)
+        assert not PriceTarget(sample.iloc[:10]).flagged(cases).any()
+        assert not PriceTarget(sample.assign(price=100000.)).flagged(cases).any()
+        variable = sample.assign(area=np.arange(40) + 80.)
+        price = PriceTarget(variable)
+        Xr, yr = price.training_data(variable, np.ones((40, 1)))
+        assert len(Xr) == 40
+        np.testing.assert_allclose(np.exp(yr + price.offset(variable)), variable.price)
+        tree = DecisionTree(task="regression", criterion="mse").fit(Xr, yr)
+        inputs = cases.drop(columns="price")
+        estimates = price.predict(tree, inputs, np.ones((len(inputs), 1)))
+        assert np.all((estimates >= variable.price.min()) & (estimates <= variable.price.max()))
+        for log_target, expected in [(0., variable.price.min()), (30., variable.price.max())]:
+            tree.fit([[0.]], [log_target])
+            np.testing.assert_allclose(price.predict(tree, inputs, np.ones((len(inputs), 1))), expected)
         scaled, held = standardize(np.array([[1., 1.], [3., 1.]]), np.array([[5., 1.]]))
         np.testing.assert_allclose(held, [[3, 0]])
         from sklearn.metrics.pairwise import rbf_kernel
