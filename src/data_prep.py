@@ -89,11 +89,19 @@ def clean(df):
     if floors[0].notna().any():
         out['floor'] = pd.to_numeric(floors[0], errors='coerce')
         out['total_floors'] = pd.to_numeric(floors[1], errors='coerce')
-    area_source = df['Sahə'] if 'Sahə' in df else df['area']
-    is_sot = area_source.astype(str).str.contains('sot', case=False, na=False)
-    out.loc[is_sot, 'area'] *= 100
-    if 'Torpaq sahəsi' in df:
-        out['land_area'] *= 100
+    # Only convert explicit units. In particular, a plot may already be in m².
+    for name in ['area', 'land_area']:
+        source = ALIASES[name] if ALIASES[name] in df else name
+        if source not in df:
+            continue
+        units = df[source].astype('string').str.lower().str.strip()
+        sot = units.str.endswith('sot', na=False)
+        m2 = units.str.contains(r'm\s*[²2]$', na=False)
+        unknown = units.str.contains(r'[^\d\s.,+\-]', na=False) & ~sot & ~m2
+        out.loc[sot, name] *= 100
+        out.loc[unknown, name] = np.nan
+        audit[name + '_units'] = dict(sot=int(sot.sum()), square_metres=int(m2.sum()),
+                                     unknown=int(unknown.sum()))
     for name in NUMERIC:
         out[name] = out[name].replace([np.inf, -np.inf], np.nan)
     for name in ['area', 'rooms', 'land_area', 'total_floors']:
@@ -113,6 +121,29 @@ def clean(df):
         raise ValueError('At least 30 valid, distinct listings are required.')
     out.attrs["cleaning_audit"] = audit
     return out
+
+
+def outlier_limits(train):
+    """Fit robust log-area and log-price-per-m² limits separately for each type."""
+    limits = {}
+    for key, values in [('area', train.area), ('rate', train.price / train.area)]:
+        logs = np.log(values)
+        groups = logs.groupby(train.category)
+        center = groups.median()
+        mad = (logs - train.category.map(center)).abs().groupby(train.category).median()
+        valid = (groups.count() >= 30) & (mad > 0)
+        limits[key] = (center[valid], 6 * 1.4826 * mad[valid])
+    return limits
+
+
+def outlier_flags(frame, limits):
+    """Label checks only. Missing areas and unseen groups are left unflagged."""
+    flags = {}
+    for key, values in [('area', frame.area), ('rate', frame.price / frame.area)]:
+        center, radius = limits[key]
+        distance = (np.log(values) - frame.category.map(center)).abs()
+        flags[key] = (distance > frame.category.map(radius)).fillna(False).to_numpy(dtype=bool)
+    return flags
 
 
 def make_features(df):
@@ -143,7 +174,8 @@ def make_features(df):
         categories = np.asarray(state["categories"][c])
         parts.append((df[c].astype(str).to_numpy()[:, None] == categories[None, :]).astype(float))
         names.extend([f"{c}={value}" for value in categories])
-    return np.column_stack(parts), df["price"].to_numpy(dtype=float), names
+    target = df["price"].to_numpy(dtype=float) if "price" in df else None
+    return np.column_stack(parts), target, names
 
 
 def make_tier_label(y_price, threshold=None):
