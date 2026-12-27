@@ -92,29 +92,25 @@ def main() -> None:
     class PriceTarget:
         """Learn a size adjustment and a separate label-quality check on training rows."""
 
-        def __init__(self, train):
-            area = train.groupby("category").area
+        def __init__(self, train, previous=False):
+            self.limits = data_prep.outlier_limits(train)
+            self.previous = previous
+            self.train = train.loc[~self.flagged(train)].copy()
+            # Reproduce the previous release for a like-for-like comparison.
+            reference = train if previous else self.train
+            self.prep = Preprocessor().fit(reference)
+            area = reference.groupby("category").area
             self.median = area.median()
             self.lower = area.quantile(.005)
             self.upper = area.quantile(.995)
-
-            log_rate = np.log(train.price / train.area)
-            center = log_rate.groupby(train.category).median()
-            deviations = (log_rate - train.category.map(center)).abs()
-            scale = 1.4826 * deviations.groupby(train.category).median()
-            # Skip small or constant groups. A missing area is not evidence of a bad price.
-            valid = (area.count() >= 30) & (scale > 0)
-            self.center = center[valid]
-            self.limit = 6 * scale[valid]
-            prices = train[~self.flagged(train)].groupby("category").price
-            self.minimum = prices.min()
-            self.maximum = prices.max()
+            prices = self.train.groupby("category").price
+            self.minimum, self.maximum = prices.min(), prices.max()
+            self.lat = reference.lat.median() if reference.lat.notna().any() else 0.
+            self.lng = reference.lng.median() if reference.lng.notna().any() else 0.
 
         def flagged(self, frame):
-            """Requires observed prices. Never use this mask as a prediction feature."""
-            log_rate = np.log(frame.price / frame.area)
-            gap = (log_rate - frame.category.map(self.center)).abs()
-            return (gap > frame.category.map(self.limit)).to_numpy()
+            checks = data_prep.outlier_flags(frame, self.limits)
+            return checks["rate"] if self.previous else checks["rate"] | checks["area"]
 
         def offset(self, frame):
             """Use only property type and area at prediction time."""
@@ -122,17 +118,78 @@ def main() -> None:
             area = frame.area.clip(category.map(self.lower), category.map(self.upper))
             return np.log(area / category.map(self.median)).fillna(0).to_numpy()
 
-        def training_data(self, frame, X):
-            keep = ~self.flagged(frame)
-            adjusted = np.log(frame.price.to_numpy()) - self.offset(frame)
-            return X[keep], adjusted[keep]
+        def features(self, frame, ratios=False, geo=False, raw_area=False):
+            X = self.prep.transform(frame)
+            names = self.prep.feature_names_.copy()
+            extra = {}
+            if raw_area:
+                extra["uncapped_area"] = frame.area.fillna(0)
+            if ratios:
+                extra["area_per_room"] = (frame.area / frame.rooms).fillna(0)
+                extra["floor_share"] = (frame.floor / frame.total_floors).fillna(0)
+            if geo:
+                north = (frame.lat.fillna(self.lat) - self.lat) * 111
+                east = (frame.lng.fillna(self.lng) - self.lng) * 111 * np.cos(np.deg2rad(self.lat))
+                extra["distance_km"] = np.hypot(north, east)
+                extra["north_east"] = north + east
+                extra["north_west"] = north - east
+            return np.column_stack([X, *extra.values()]), names + list(extra)
 
-        def predict(self, tree, frame, X):
-            # Undo the size adjustment without extrapolating outside training prices.
-            estimate = np.exp(tree.predict(X) + self.offset(frame))
+        def restore(self, frame, adjusted):
             low = frame.category.map(self.minimum).fillna(self.minimum.min())
             high = frame.category.map(self.maximum).fillna(self.maximum.max())
-            return np.clip(estimate, low.to_numpy(), high.to_numpy())
+            return np.clip(np.exp(adjusted), low.to_numpy(), high.to_numpy())
+
+    class PriceTree:
+        """Fit a pooled tree or route listings by category. Both solvers use identical data."""
+
+        def __init__(self, price, params, sklearn=False):
+            self.price = price
+            self.options = params.copy()
+            self.grouped = self.options.pop("grouped", False)
+            self.power = self.options.pop("power", 1.)
+            self.features = {k: self.options.pop(k, False) for k in ("ratios", "geo", "raw_area")}
+            self.sklearn = sklearn
+
+        def offset(self, frame):
+            power = np.where(frame.category.isin(["torpaq", "obyekt"]), self.power, 1.)
+            return self.price.offset(frame) * power
+
+        def fit(self):
+            frame = self.price.train
+            X, self.names = self.price.features(frame, **self.features)
+            y = np.log(frame.price.to_numpy()) - self.offset(frame)
+            self.models = {}
+            self.feature_importances_ = np.zeros(X.shape[1])
+            self.fallback = float(np.median(y))
+            groups = frame.groupby("category").indices if self.grouped else {None: np.arange(len(y))}
+            for category, ids in groups.items():
+                # No threshold can split a constant column within one property type.
+                rows = X[ids]
+                active = np.flatnonzero(np.ptp(rows, axis=0) > 0)
+                if not len(active):
+                    active = np.array([0])
+                if self.sklearn:
+                    model = DecisionTreeRegressor(random_state=SEED, **self.options)
+                else:
+                    model = DecisionTree(task="regression", criterion="mse", **self.options)
+                model.fit(rows[:, active], y[ids])
+                self.models[category] = (model, active)
+                self.feature_importances_[active] += (len(ids) / len(y)) * model.feature_importances_
+            total = self.feature_importances_.sum()
+            if total:
+                self.feature_importances_ /= total
+            return self
+
+        def predict(self, frame):
+            X, _ = self.price.features(frame, **self.features)
+            adjusted = np.full(len(frame), self.fallback)
+            groups = frame.groupby("category").indices if self.grouped else {None: np.arange(len(frame))}
+            for category, ids in groups.items():
+                if category in self.models:
+                    model, active = self.models[category]
+                    adjusted[ids] = model.predict(X[ids][:, active])
+            return self.price.restore(frame, adjusted + self.offset(frame))
 
     def train_svm(X, y, params):
         params = params.copy()
@@ -248,32 +305,65 @@ def main() -> None:
 
     def tune(train, validation, threshold, quick=False):
         prep, X, Xv, y, yv, labels, labels_v = prepare(train, validation, threshold)
-        price = PriceTarget(train)
-        Xr, yr = price.training_data(train, X)
         rows, selected = [], {}
-        depths = [3, 6] if quick else [3, 6, 10]
-        leaves = [5, 20]
-        for task, criteria in [("regression", ["mse"]), ("classification", ["gini", "entropy"])]:
-            candidates = []
-            task_depths = depths + ([14, 18] if task == "regression" and not quick else [])
-            for criterion, depth, leaf in product(criteria, task_depths, leaves):
-                params = dict(criterion=criterion, max_depth=depth, min_samples_leaf=leaf)
-                tree = DecisionTree(task=task, **params)
-                started = perf_counter()
-                if task == "regression":
-                    tree.fit(Xr, yr)
-                    fitted = price.predict(tree, train, X)
-                    train_score = evaluate.rmse(np.log(y), np.log(fitted))
-                    val_score = evaluate.rmse(np.log(yv), np.log(price.predict(tree, validation, Xv)))
-                else:
-                    tree.fit(X, labels)
-                    train_score = classification_metrics(labels, tree.predict(X), tree.predict_proba(X)[:, 1])["f1"]
-                    val_score = classification_metrics(labels_v, tree.predict(Xv), tree.predict_proba(Xv)[:, 1])["f1"]
-                rows.append(dict(model=f"tree_{task}", **params, train_score=train_score,
-                                 validation_score=val_score, fit_seconds=perf_counter() - started))
-                candidates.append((val_score if task == "regression" else -val_score, params))
-                print(f"  Tree {task}: depth={depth}, leaf={leaf}, {criterion}: {val_score:.4f}", flush=True)
-            selected[f"tree_{task}"] = min(candidates, key=lambda pair: pair[0])[1]
+        previous = PriceTree(PriceTarget(train, previous=True),
+                             dict(max_depth=18, min_samples_leaf=20)).fit()
+        old = regression_metrics(yv, previous.predict(validation))
+        rows.append(dict(model="previous_tree", validation_score=old["log_rmse"],
+                         validation_rmse=old["rmse"], validation_mae=old["mae"]))
+        price = PriceTarget(train)
+        candidates = []
+
+        def try_price(params, stage):
+            start = perf_counter()
+            tree = PriceTree(price, params).fit()
+            elapsed = perf_counter() - start
+            score = regression_metrics(yv, tree.predict(validation))
+            train_score = evaluate.rmse(np.log(y), np.log(tree.predict(train)))
+            rows.append(dict(model="tree_regression", stage=stage, criterion="mse", **params,
+                             train_score=train_score, validation_score=score["log_rmse"],
+                             validation_rmse=score["rmse"], validation_mae=score["mae"], fit_seconds=elapsed))
+            # Use every validation listing and protect both typical and relative errors.
+            eligible = score["mae"] <= old["mae"] and score["log_rmse"] <= old["log_rmse"]
+            candidates.append((not eligible, score["rmse"], params))
+            print(f"  {stage} {params}: RMSE={score['rmse']:,.0f}, MAE={score['mae']:,.0f}, "
+                  f"log-RMSE={score['log_rmse']:.4f}", flush=True)
+
+        # Compare feature sets at fixed depth and leaf size, then tune the winning design.
+        designs = [
+            (False, False, False, False, 1.),
+            (False, True, True, True, .75),
+            (True, False, False, True, 1.),
+            (True, True, False, True, .75),
+            (True, False, True, True, .75),
+            (True, True, True, True, .75),
+            (True, True, True, True, 1.),
+        ]
+        for grouped, ratios, geo, raw_area, power in designs:
+            try_price(dict(grouped=grouped, ratios=ratios, geo=geo, raw_area=raw_area, power=power,
+                           max_depth=6 if quick else 18, min_samples_leaf=20), "features")
+        best = min(candidates, key=lambda item: item[:2])[2]
+        depths = [3, 6] if quick else [6, 10, 14, 18, 22]
+        for depth, leaf in product(depths, [10, 20] if quick else [10, 20, 35]):
+            params = dict(best, max_depth=depth, min_samples_leaf=leaf)
+            if params != best:
+                try_price(params, "depth")
+        winner = min(candidates, key=lambda item: item[:2])[2]
+        selected["tree_regression"] = winner
+        print(f"  Selected regression: {winner}", flush=True)
+
+        candidates = []
+        for criterion, depth, leaf in product(["gini", "entropy"], [3, 6] if quick else [3, 6, 10], [5, 20]):
+            params = dict(criterion=criterion, max_depth=depth, min_samples_leaf=leaf)
+            started = perf_counter()
+            tree = DecisionTree(task="classification", **params).fit(X, labels)
+            train_score = classification_metrics(labels, tree.predict(X), tree.predict_proba(X)[:, 1])["f1"]
+            val_score = classification_metrics(labels_v, tree.predict(Xv), tree.predict_proba(Xv)[:, 1])["f1"]
+            rows.append(dict(model="tree_classification", **params, train_score=train_score,
+                             validation_score=val_score, fit_seconds=perf_counter() - started))
+            candidates.append((-val_score, params))
+            print(f"  Tree classification: depth={depth}, leaf={leaf}, {criterion}: {val_score:.4f}", flush=True)
+        selected["tree_classification"] = min(candidates, key=lambda pair: pair[0])[1]
 
         Xs, Xvs = standardize(X, Xv)
         lambdas = [.001, .01] if quick else [.0001, .001, .01]
@@ -313,21 +403,17 @@ def main() -> None:
         y = train.price.to_numpy()
         labels, _ = make_tier_label(y, threshold)
         runs = {}
-        for task in ["regression", "classification"]:
-            params = selected[f"tree_{task}"]
-            own = DecisionTree(task=task, **params)
-            sklearn_params = {**params, "random_state": SEED}
-            if task == "regression":
-                features, target = prep.price.training_data(train, X)
-                sklearn_params["criterion"] = "squared_error"
-                baseline = DecisionTreeRegressor(**sklearn_params)
-            else:
-                features, target = X, labels
-                baseline = DecisionTreeClassifier(**sklearn_params)
-            for prefix, model in [("scratch", own), ("sklearn", baseline)]:
-                start = perf_counter()
-                model.fit(features, target)
-                runs[f"{prefix}_tree_{task}"] = dict(model=model, task=task, fit_seconds=perf_counter() - start)
+        for prefix in ["scratch", "sklearn"]:
+            start = perf_counter()
+            model = PriceTree(prep.price, selected["tree_regression"], sklearn=prefix == "sklearn").fit()
+            runs[f"{prefix}_tree_regression"] = dict(model=model, task="regression", fit_seconds=perf_counter() - start)
+
+        params = selected["tree_classification"]
+        for prefix, model in [("scratch", DecisionTree(task="classification", **params)),
+                              ("sklearn", DecisionTreeClassifier(random_state=SEED, **params))]:
+            start = perf_counter()
+            model.fit(X, labels)
+            runs[f"{prefix}_tree_classification"] = dict(model=model, task="classification", fit_seconds=perf_counter() - start)
 
         for kind in ["linear", "rff"]:
             params = selected[f"svm_{kind}"].copy()
@@ -360,7 +446,7 @@ def main() -> None:
             model = run["model"]
             start = perf_counter()
             if run["task"] == "regression":
-                pred = prep.price.predict(model, heldout, X)
+                pred = model.predict(heldout)
                 scores = None
             else:
                 pred = model.predict(X)
@@ -390,22 +476,31 @@ def main() -> None:
 
     def regression_audit(train, test, prep, predictions, constants):
         """Compare both versions on identical rows, before and after the label screen."""
-        previous = DecisionTree(task="regression", criterion="mse", max_depth=18, min_samples_leaf=20)
-        previous.fit(prep.transform(train), np.log(train.price.to_numpy()))
+        previous = PriceTree(PriceTarget(train, previous=True),
+                             dict(max_depth=18, min_samples_leaf=20)).fit()
         y = test.price.to_numpy()
-        estimates = {"previous_tree": np.exp(previous.predict(prep.transform(test)))}
+        estimates = {"previous_tree": previous.predict(test)}
         estimates.update({k: p for k, p in predictions.items() if "regression" in k})
         estimates.update({k: np.full(len(y), value) for k, value in constants.items()})
         flagged = prep.price.flagged(test)
         rows = []
         for name, pred in estimates.items():
             squared = (y - pred) ** 2
-            for sample, mask in [("full", np.ones(len(y), dtype=bool)), ("screened", ~flagged)]:
+            samples = {
+                "full": np.ones(len(y), dtype=bool),
+                "screened": ~flagged,
+                "screened_apartments": ~flagged & test.category.isin(["yeni tikili", "köhnə tikili"]).to_numpy(),
+                "screened_land_commercial": ~flagged & test.category.isin(["torpaq", "obyekt"]).to_numpy(),
+            }
+            for sample, mask in samples.items():
                 if not mask.any():
                     continue
                 errors = squared[mask]
                 share = errors.max() / errors.sum() if errors.sum() else 0.
+                relative = np.abs(pred[mask] - y[mask]) / y[mask]
                 rows.append(dict(model=name, sample=sample, n=int(mask.sum()),
+                                 median_ape_pct=100 * float(np.median(relative)),
+                                 within_20_pct=100 * float(np.mean(relative <= .2)),
                                  largest_error_share=share, **regression_metrics(y[mask], pred[mask])))
         return pd.DataFrame(rows)
 
@@ -471,6 +566,12 @@ def main() -> None:
         fig, axes = plt.subplots(1, 2, figsize=(12, 4))
         for ax, task in zip(axes, ["regression", "classification"]):
             part = tuning[tuning.model == f"tree_{task}"]
+            if task == "regression":
+                part = part[part.stage == "depth"]
+                design = tuning[tuning.stage == "features"]
+                for key in ["grouped", "geo", "ratios", "raw_area", "power"]:
+                    design = design[design[key] == part[key].iloc[0]]
+                part = pd.concat([part, design])
             for (criterion, leaf), group in part.groupby(["criterion", "min_samples_leaf"]):
                 group = group.sort_values("max_depth")
                 line, = ax.plot(group.max_depth, group.validation_score, "o-", label=f"{criterion}, leaf={int(leaf)} val")
@@ -533,7 +634,8 @@ def main() -> None:
         for ax, task in zip(axes[:2], ["regression", "classification"]):
             importance = runs[f"scratch_tree_{task}"]["model"].feature_importances_
             ids = np.argsort(importance)[-12:]
-            ax.barh(names[ids], importance[ids], color="#287c8e")
+            columns = np.asarray(runs['scratch_tree_regression']['model'].names) if task == 'regression' else names
+            ax.barh(columns[ids], importance[ids], color="#287c8e")
             ax.set(title=f"Tree {task}", xlabel="Impurity-decrease importance")
         weights = runs["scratch_svm_linear"]["model"].estimator.w
         ids = np.argsort(np.abs(weights))[-12:]
@@ -597,7 +699,6 @@ def main() -> None:
         _, threshold = make_tier_label(train.price)
         print(f"  Train: {len(train)}, validation: {len(validation)}, test: {len(test)}", flush=True)
         print(f"  Training price-tier threshold: {threshold:,.0f} AZN", flush=True)
-        save_json(output / "cleaning.json", audit)
         print("[2/7] Training-only EDA and validation search", flush=True)
         eda(train, threshold, figures)
         selected, tuning = tune(train, validation, threshold, quick)
@@ -635,18 +736,28 @@ def main() -> None:
         comparison.to_csv(output / "regression_audit.csv", index=False)
         counts = {name: int(prep.price.flagged(part).sum()) for name, part in
                   [("train", train), ("validation", validation), ("test", test)]}
-        print(f"  Price flags by split: {counts}. Only regression training excludes flags.")
+        for part_name, part in [("train", train), ("validation", validation), ("test", test)]:
+            flags = data_prep.outlier_flags(part, prep.price.limits)
+            audit[part_name] = dict(rate=int(flags["rate"].sum()), area=int(flags["area"].sum()),
+                                    both=int((flags["rate"] & flags["area"]).sum()),
+                                    flagged=counts[part_name], unflagged=len(part) - counts[part_name],
+                                    excluded_from_fit=counts[part_name] if part_name == "train" else 0)
+        save_json(output / "cleaning.json", audit)
+        print(f"  Price and area flags by split: {counts}. Only regression training excludes flags.")
         print("  Full test and secondary label-based sensitivity analysis (AZN):")
         print(comparison[["model", "sample", "n", "rmse", "mae", "median_ae", "r2",
-                          "log_rmse", "log_r2"]].round(4).to_string(index=False))
+                          "log_rmse", "median_ape_pct"]].round(4).to_string(index=False))
         error_analysis(train, test, predictions, threshold).to_csv(output / "error_analysis.csv", index=False)
         model_diagnostics(prep, runs, test, predictions, threshold, figures)
         boundary_sensitivity(train, threshold, figures).to_csv(output / "boundary_sensitivity.csv", index=False)
-        effects = pd.DataFrame({"feature": prep.feature_names_,
-                               "tree_regression_importance": runs["scratch_tree_regression"]["model"].feature_importances_,
-                               "tree_classification_importance": runs["scratch_tree_classification"]["model"].feature_importances_,
-                               "linear_svm_weight": runs["scratch_svm_linear"]["model"].estimator.w})
-        effects.to_csv(output / "feature_effects.csv", index=False)
+        tree = runs["scratch_tree_regression"]["model"]
+        effects = pd.DataFrame({
+            "tree_regression_importance": pd.Series(tree.feature_importances_, index=tree.names),
+            "tree_classification_importance": pd.Series(
+                runs["scratch_tree_classification"]["model"].feature_importances_, index=prep.feature_names_),
+            "linear_svm_weight": pd.Series(runs["scratch_svm_linear"]["model"].estimator.w, index=prep.feature_names_),
+        })
+        effects.to_csv(output / "feature_effects.csv", index_label="feature")
         diagnostics, objectives = {}, []
         for kind in ["linear", "rff"]:
             model = runs[f"scratch_svm_{kind}"]["model"].estimator
@@ -670,30 +781,31 @@ def main() -> None:
                         clean_rows_before_sampling=audit["clean_rows"], rows_used=len(frame),
                         split_sizes=dict(train=len(train), validation=len(validation), test=len(test)),
                         tier_threshold_azn=threshold, feature_count=len(prep.feature_names_),
-                        price_flags=counts, regression_train_rows=len(train) - counts["train"],
+                        price_flags=counts, regression_features=tree.names, regression_train_rows=len(train) - counts["train"],
                         python=platform.python_version(), platform=platform.platform(),
                         versions={name: version(name) for name in ["numpy", "pandas", "matplotlib", "scikit-learn", "scipy", "threadpoolctl"]},
                         elapsed_seconds=perf_counter() - started, svm=diagnostics,
                         protocol=[
                             "Fixed 70% training partition; remaining rows split by training-derived tier into validation/test.",
                             "Train/validation/test share no listing URLs after cleaning.",
-                            "Train-only 1%/99% predictor clipping, imputation and categorical vocabulary.",
+                            "Training-only imputation, vocabulary and 1%/99% clipping for base numeric features.",
                             "Unknown categorical values map to all-zero indicators.",
-                            "Regression fits log price minus log relative area, then restores the offset before exponentiating.",
-                            "Area is bounded at training category quantiles 0.005 and 0.995 and divided by category median.",
+                            "Regression fits log price minus power times log relative area and reverses this adjustment.",
+                            "Only the size adjustment uses category quantiles 0.005 and 0.995 before dividing by median area.",
                             "Predicted prices stay within the unflagged training range by category, with global fallback.",
-                            "Flag log price per square metre beyond six scaled MADs in training categories with 30+ areas.",
+                            "Apply six scaled MADs to log area and log price per m² per type with 30+ training areas.",
+                            "The selected power applies to relative area for land and commercial listings only.",
                             "Only regression fitting excludes flags. Validation, CV and main test metrics use all held-out rows.",
                             "Screened test metrics require observed prices and are a secondary sensitivity analysis only.",
-                            "Regression selection minimizes validation log RMSE; classification selection maximizes validation F1.",
-                            "Revision expands regression depth and RFF bandwidth/dimension/epoch candidates using validation only.",
+                            "Rank by validation AZN RMSE, preferring no increase in MAE or log RMSE vs the previous fit. Classifiers maximize F1.",
+                            "Compare pooled and per-type regression trees at fixed depth, then tune depth and leaf size.",
                             "The historical test results were already observed before this revision; this is not a fresh blind test.",
                             "Final models retain the original training partition; validation is not added to training.",
                             "CV uses only training rows, refits preprocessing and tier thresholds within each fold.",
                             "CV mean/std measures fixed-configuration variation, not a test confidence interval or nested CV.",
                             "SGDClassifier uses the same lambda (alpha), epochs, scaling and RFF map; optimizer and projection differ.",
                             "Tree differences may reflect float32 sklearn thresholds and split tie-breaking.",
-                            "Fit/predict timing excludes shared data preparation; SVM timing includes its scaling and mapping.",
+                            "Times exclude common data preparation. Regression includes feature transforms and SVM includes scaling and mapping.",
                             "RFF margin is measured in the approximate feature space; support mask uses signed margin <= 1.",
                             "Extreme valid prices remain; inspect price-tail and sparse-location errors.",
                             "Listing deduplication cannot guarantee distinct properties advertised under different URLs.",
@@ -757,26 +869,46 @@ def main() -> None:
         assert prep.transform(va)[:, 0].max() == prep.state_["upper"][0]
         assert "unseen" not in prep.state_["categories"]["location"]
         sample = pd.DataFrame({"category": "flat", "area": 100., "price": np.linspace(80000, 120000, 40)})
-        price = PriceTarget(sample)
+        limits = data_prep.outlier_limits(sample)
         cases = pd.DataFrame({"category": ["flat"] * 5 + ["other"],
                               "area": [100., 100., 100., 5000., np.nan, 100.],
                               "price": [100000., 1., 600000000., 5000000., 100000., 1.]})
-        np.testing.assert_array_equal(price.flagged(cases), [False, True, True, False, False, False])
-        np.testing.assert_allclose(price.offset(cases.drop(columns="price")), 0.)
-        assert not PriceTarget(sample.iloc[:10]).flagged(cases).any()
-        assert not PriceTarget(sample.assign(price=100000.)).flagged(cases).any()
+        np.testing.assert_array_equal(data_prep.outlier_flags(cases, limits)["rate"],
+                                      [False, True, True, False, False, False])
+        for small in [sample.iloc[:10], sample.assign(price=100000.)]:
+            assert not data_prep.outlier_flags(cases, data_prep.outlier_limits(small))["rate"].any()
         variable = sample.assign(area=np.arange(40) + 80.)
-        price = PriceTarget(variable)
-        Xr, yr = price.training_data(variable, np.ones((40, 1)))
-        assert len(Xr) == 40
-        np.testing.assert_allclose(np.exp(yr + price.offset(variable)), variable.price)
-        tree = DecisionTree(task="regression", criterion="mse").fit(Xr, yr)
-        inputs = cases.drop(columns="price")
-        estimates = price.predict(tree, inputs, np.ones((len(inputs), 1)))
-        assert np.all((estimates >= variable.price.min()) & (estimates <= variable.price.max()))
-        for log_target, expected in [(0., variable.price.min()), (30., variable.price.max())]:
-            tree.fit([[0.]], [log_target])
-            np.testing.assert_allclose(price.predict(tree, inputs, np.ones((len(inputs), 1))), expected)
+        assert data_prep.outlier_flags(cases, data_prep.outlier_limits(variable))["area"][3]
+        units = raw.copy()
+        units["Torpaq sahəsi"] = ["2 sot", "200 m²", "5 ha", "2,5 sot"] * 25
+        parsed = data_prep.clean(units)
+        np.testing.assert_allclose(parsed.land_area[:4], [200., 200., np.nan, 250.])
+        price = PriceTarget(tr)
+        params = dict(max_depth=3, min_samples_leaf=3, grouped=True,
+                      ratios=True, geo=True, raw_area=True, power=.75)
+        tree = PriceTree(price, params).fit()
+        inputs = va.drop(columns="price")
+        estimates = tree.predict(inputs)
+        np.testing.assert_allclose(estimates, tree.predict(va.assign(price=1.)))
+        assert np.all(np.isfinite(tree.predict(inputs.assign(category="unseen"))))
+        assert np.all((estimates >= tr.price.min()) & (estimates <= tr.price.max()))
+        adjusted = np.log(price.train.price.to_numpy()) - tree.offset(price.train)
+        np.testing.assert_allclose(price.restore(price.train, adjusted + tree.offset(price.train)),
+                                   price.train.price)
+        for value, expected in [(0., price.minimum.min()), (30., price.maximum.max())]:
+            np.testing.assert_allclose(price.restore(inputs, np.full(len(inputs), value)), expected)
+        # Opposite price levels and interleaved rows make incorrect routing visible.
+        mixed = tr.copy()
+        mixed["category"] = np.where(np.arange(len(tr)) % 2, "flat", "office")
+        mixed["price"] = np.where(mixed.category == "flat", 100000., 250000.)
+        routed = PriceTree(PriceTarget(mixed), params).fit()
+        assert len(routed.models) == 2
+        np.testing.assert_allclose(routed.predict(mixed.drop(columns="price")), mixed.price)
+        ratios = tr.iloc[:2].assign(area=[90., 50.], rooms=[3., np.nan], floor=[2., 1.],
+                                    total_floors=[8., np.nan])
+        matrix, names = price.features(ratios, ratios=True)
+        np.testing.assert_allclose(matrix[:, names.index("area_per_room")], [30., 0.])
+        np.testing.assert_allclose(matrix[:, names.index("floor_share")], [.25, 0.])
         scaled, held = standardize(np.array([[1., 1.], [3., 1.]]), np.array([[5., 1.]]))
         np.testing.assert_allclose(held, [[3, 0]])
         from sklearn.metrics.pairwise import rbf_kernel
