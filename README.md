@@ -8,7 +8,7 @@ Can a model estimate a property’s asking price? How well can it tell whether a
 
 | Task | Target | Implementation |
 | --- | --- | --- |
-| Regression | Asking price in AZN | NumPy decision tree fitted to size-adjusted log prices |
+| Regression | Asking price in AZN | A NumPy decision tree for each property type, fitted to size-adjusted log prices |
 | Classification | Whether the price exceeds the training median | NumPy classification tree and a mini-batch Pegasos SVM with linear and random Fourier features |
 
 We evaluated the custom models against scikit-learn baselines on the same splits. The [report](report/report.pdf) compares prediction errors, classification performance and training time.
@@ -17,7 +17,8 @@ We evaluated the custom models against scikit-learn baselines on the same splits
 
 1. **Clean the listings.** We kept one observation per listing URL, standardized area units and split floor descriptions into numeric features.
 2. **Separate training from evaluation.** The training set determines the imputation values, clipping bounds and price threshold. For this split, a listing at exactly 210,000 AZN belongs to the standard tier. Only prices above that threshold count as premium.
-3. **Measure the effect of outliers.** The regression experiment uses a training-only check for unusual prices per square metre within each property type. All 9,669 test listings remain in the main evaluation.
+3. **Check unusual listings.** We learned limits for area and price per square metre from each property type in the training set. We excluded 59 flagged rows from regression training and kept all 9,669 listings in the main test.
+4. **Compare price models.** We ranked 21 configurations by validation RMSE in AZN, giving priority to those that also matched or improved MAE and log-RMSE. The selected model reduced validation RMSE by 9.8% and full-test MAE by 2.2%. On the same 9,655 unflagged test listings, RMSE rose by 4.1%, mainly due to land and commercial properties.
 
 ## Run locally
 

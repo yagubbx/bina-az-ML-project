@@ -61,7 +61,7 @@
 \end{center}
 \begin{quote}\small
 \abstractkw{Abstract---}
-We use 64,454 distinct Bina.az listings to predict asking prices and classify properties by whether the asking price exceeds the training median. We implement a decision tree and a mini-batch Pegasos support-vector machine in NumPy and compare them with scikit-learn. For regression, a price-per-area check excludes 54 training outliers. A size adjustment lets the tree compare properties of different sizes within each property type. On all 9,669 test listings, mean absolute error falls from 185,430 to 171,226 AZN and log-RMSE falls from 0.4102 to 0.3788. In a separate comparison on the same 9,656 unflagged listings, the updated tree reduces RMSE by 22.1\% and MAE by 14.6\%. The classification tree reaches F1 of 0.9068 and ROC-AUC of 0.9594. The linear and non-linear SVMs reach F1 of 0.8553 and 0.8478. Repository: \href{https://github.com/yagubbx/bina-az-ML-project}{\texttt{github.com/yagubbx/bina-az-ML-project}}.
+We predict asking prices and price tiers from 64,454 Bina.az listings. We implement decision trees and a mini-batch Pegasos support-vector machine in NumPy and compare them with scikit-learn. For price prediction we fit separate trees for seven property types. We check area and price per square metre within each type and exclude 59 unusual training examples. Validation RMSE falls from 361,399 to 325,806 AZN. On all 9,669 test listings, mean absolute error falls from 171,226 to 167,518 AZN. The gains differ by property type. Among unflagged listings, apartment RMSE falls by 8.4\%, while land and commercial RMSE rises by 4.7\%. The classification tree reaches F1 of 0.9068 and ROC-AUC of 0.9594. Repository: \href{https://github.com/yagubbx/bina-az-ML-project}{\texttt{github.com/yagubbx/bina-az-ML-project}}.
 
 \vspace{0.5em}
 \abstractkw{Index Terms---}decision tree, support-vector machine, Pegasos, random Fourier features, real estate, regression.
@@ -72,7 +72,7 @@ We use 64,454 distinct Bina.az listings to predict asking prices and classify pr
 \section{Introduction}
 Property listings combine numeric characteristics, location and categorical information. They also contain repeated records, missing values and unusual prices. This makes them useful for studying both model implementation and the practical effects of data preparation. The target in this project is an \emph{asking price}; the dataset does not establish the final transaction price.
 
-Task A predicts price with a decision tree trained on size-adjusted log price. Task B predicts a price tier with a classification tree and an SVM. The main contributions are a shared data pipeline, NumPy implementations of both algorithms, a non-linear SVM extension, and a comparison with matched scikit-learn baselines. The purpose is to understand model behaviour and explain errors, rather than report only the strongest metric.
+Task A estimates asking prices using area, property type and location. We compare one shared regression tree with a separate tree for each property type. Task B predicts the price tier with a classification tree and two SVM variants. We evaluate both tasks on the same listings.
 
 \section{Background}
 Decision trees split a feature space into regions. A classification tree selects splits that reduce class impurity, while a regression tree reduces within-node target variance. Their stopping rules limit complexity. The scikit-learn tree documentation provides the reference behaviour used in the comparison~\cite{trees}.
@@ -83,9 +83,9 @@ A soft-margin SVM balances a weight penalty with hinge loss. Pegasos optimizes t
 \subsection{Dataset and cleaning decisions}
 The source is the Bina.az Sale Project dataset published on Kaggle~\cite{data}. Table~\ref{tab:data} summarizes the data used here. The pipeline retains the first observed record for each listing URL in file order. This removes 36,321 repeated snapshots, leaving 64,454 rows. There are no additional exact-row duplicate removals and no rows removed by the positive-price or AZN-currency checks in this run. Different URLs may still describe the same property.
 
-Numeric strings are converted to numbers. Area values expressed in sot are multiplied by 100 to obtain square metres. Floor information is separated into the current floor and total number of floors. Non-positive area and room values, inconsistent floors and invalid geographic coordinates become missing values. Geographic validation checks coordinate ranges, not the correctness of each location.
+We convert area to square metres using the stated unit. One sot equals 100 square metres. Unsupported units count as missing. We separate the floor number from the total number of floors. Non-positive areas or room counts, invalid floors and out-of-range coordinates count as missing.
 
-Missing numeric values use training medians. Missing categories receive a dedicated value. Numeric inputs are clipped using their training 1st and 99th percentiles. The model also receives missing-value indicators and one-hot categorical columns. Unseen categories map to all-zero indicators. These steps produce 179 input features. The recorded asking prices remain unchanged.
+Training medians fill numeric gaps. We clip base numeric inputs at their training 1st and 99th percentiles and add missing-value indicators. Categories use one-hot encoding with an explicit missing value. Unseen categories map to zero indicators. This gives 179 base features. Recorded prices stay unchanged.
 
 \begin{table}[t]\centering\small
 \caption{Dataset and split summary. Premium means price strictly above 210,000 AZN.}\label{tab:data}
@@ -102,7 +102,7 @@ Test & 9,669 & 49.79\\\bottomrule
 \subsection{Features and target leakage}
 Numeric predictors are area, rooms, floor, total floors, land area, latitude and longitude. Categorical predictors are location, city, building type, property category, repair status, bill-of-sale status and mortgage availability. Absent flags remain missing rather than becoming a confirmed negative answer. For example, 6,094 cleaned rows have missing room counts and 54,823 have missing land area.
 
-The columns \texttt{unit\_price} and \texttt{total\_price} are excluded from both tasks: one is a price-derived quantity and the other restates the target. The feature whitelist also excludes names, raw addresses, listing identifiers, scraping metadata and free text. Listing URLs serve only to remove repeated records; they are not model inputs.
+We exclude \texttt{unit\_price} and \texttt{total\_price} from both tasks because they reveal the target. We also exclude names, raw addresses, IDs, scraping metadata and free text. Listing URLs serve only to remove repeated records.
 
 \subsection{Targets, splits and exploratory analysis}
 A seeded permutation reserves 70\% of the cleaned data for training. Its median price, 210,000 AZN, defines the premium label. The remaining data are divided into validation and test partitions stratified by that label. Thus, validation and test are stratified; the initial training reservation is random. Ties at the median belong to the standard class. No held-out price contributes to the threshold.
@@ -110,13 +110,13 @@ A seeded permutation reserves 70\% of the cleaned data for training. Its median 
 Exploratory plots use training data only and cover raw and log-price distributions, area versus price, room counts, coordinates and tier balance. Prices have a long upper tail. The training 90th percentile is 520,000 AZN. Location is informative but coverage is uneven. Median imputation, category vocabularies and scaling are fitted after splitting, so held-out rows cannot influence these statistics.
 
 \subsection{Outlier handling for regression}
-We check prices within each property type so that a large plot and a small flat do not share a single price limit. For each training listing with a usable area $a_i$, we compute $r_i=\log(y_i/a_i)$ from its price $y_i$. Within each type, $m$ is the median of $r$ and $d$ is the median absolute deviation, $\mathrm{median}(|r_i-m|)$. We flag a row when
+For each property type we examine two quantities separately, log area and log asking price per square metre. For either quantity $x$, we estimate its median $m$ and median absolute deviation $d=\mathrm{median}(|x_i-m|)$ on training data. A listing is flagged if either quantity satisfies
 \[
-  |r_i-m|>6(1.4826)d.
+  |x_i-m|>6(1.4826)d.
 \]
-The wide cutoff targets only extreme values in either direction. We keep rows with missing area and skip groups with fewer than 30 usable areas or zero spread. This rule excludes 54 of 45,117 training labels from both regression fits. Classification keeps all rows.
+We use a wide limit to keep most genuine variation within a type. We skip missing areas and checks with fewer than 30 usable rows or zero spread. Of 45,117 training rows, 54 exceed the price limits, nine exceed the area limits and four exceed both. This leaves 45,058 for regression. Classification keeps all rows.
 
-The check uses observed prices only to assess labels. Neither the ratio nor the flag enters the feature matrix. We retain all validation and test rows for scoring. We also apply the same training limits after prediction to measure sensitivity to flagged labels.
+The price check needs the observed label. Neither the flag nor the price ratio is a predictor. We score all validation and test rows, then use the training limits for a separate test comparison.
 
 \section{Method}
 \subsection{Decision tree}
@@ -124,15 +124,15 @@ For class proportions $p_k$, the supported impurities are
 \begin{equation}
 G=1-\sum_k p_k^2,\qquad H=-\sum_k p_k\log_2 p_k.
 \end{equation}
-Regression uses $I=N^{-1}\sum_i(z_i-\bar z)^2$, where $z_i=\log(y_i)-\log(s_i)$. The size factor $s_i$ is area divided by the training median area for that property type. We bound area at the type's training 0.5th and 99.5th percentiles before dividing. If the type or area is unavailable, $s_i=1$. This adjustment uses the original area before the separate feature clipping step. The gain of a split into left and right children is
+Each regression tree minimizes $I=N^{-1}\sum_i(z_i-\bar z)^2$ with $z_i=\log(y_i)-b\log(s_i)$. The factor $s_i$ is area divided by the training median area of that type. We first bound area at the type's training 0.5th and 99.5th percentiles. Missing areas or unseen types use $s_i=1$. The selected $b$ is 0.75 for land and commercial property and 1 elsewhere. The gain of a split is
 \begin{equation}
 \Delta I=I_P-\frac{N_L}{N_P}I_L-\frac{N_R}{N_P}I_R.
 \end{equation}
 For each feature, the implementation sorts values and tests thresholds between distinct adjacent values. Cumulative class counts or target sums allow candidate evaluation without rebuilding each child for every threshold. Recursion chooses the largest positive gain that satisfies the leaf-size constraint.
 
-Growth stops at maximum depth, an insufficient split size, a pure or unsplittable node, or an insufficient weighted impurity decrease. The API supports \texttt{max\_depth}, \texttt{min\_samples\_split}, \texttt{min\_samples\_leaf} and \texttt{min\_impurity\_decrease}. Experiments vary depth and leaf size, while the other two retain defaults of 2 and 0. Classification leaves return a majority class and class-frequency probabilities. A regression leaf stores the mean $\bar z$ of the adjusted targets. We predict $s_i\exp(\bar z)$ in AZN. For example, at twice the median area a leaf estimate of 150,000 AZN gives 300,000 AZN before limits. To avoid extreme extrapolation, we bound predictions by the unflagged training price range for that type, using the overall unflagged range for unseen types.
+Growth stops at the depth limit, a pure or unsplittable node, insufficient samples or insufficient gain. We vary depth and minimum leaf size. The minimum split size stays at 2 and minimum impurity decrease at 0. Classification leaves use class frequencies. For price, each type has its own tree. A leaf predicts $s_i^b\exp(\bar z)$ in AZN. A flat twice its type's median size thus receives twice the leaf's base price. Predictions stay within the retained training price range of that type. Unseen types use the overall median adjusted log price and global bounds.
 
-Feature importance sums sample-weighted impurity reductions for each feature and normalizes the totals. It measures use within this fitted tree, not a causal effect on price.
+We combine normalized split importances across trees in proportion to their training counts. These scores describe how the trees split their inputs.
 
 \subsection{Pegasos SVM}
 Training labels are mapped to $y_i\in\{-1,+1\}$. With score $f_i=\mathbf w^\top\mathbf x_i+b$, the objective is
@@ -160,19 +160,21 @@ where $\boldsymbol\omega_j\sim\mathcal N(0,2\gamma I)$ and $u_j\sim U(0,2\pi)$. 
 
 \section{Experimental Setup}
 \subsection{Selection and baselines}
-The regression tree search covers depths $\{3,6,10,14,18\}$ and leaf sizes $\{5,20\}$. Classification uses depths $\{3,6,10\}$, both leaf sizes, and Gini or entropy. Selection minimizes validation log-RMSE for regression and maximizes validation F1 for classification.
+At depth 18 and minimum leaf size 20, we compare seven combinations of shared or separate trees, size adjustment and features. For the best design we test depths $\{6,10,14,18,22\}$ and minimum leaf sizes $\{10,20,35\}$. Of 21 distinct candidates we prefer those matching or improving both previous validation MAE and log-RMSE, then minimize validation RMSE in AZN.
+
+The selected model adds four features to the 179 base columns. These are unclipped area, approximate distance to the training median coordinates, and two diagonal coordinates. With north and east offsets in kilometres, the diagonals are their sum and difference. We also tested area per room and relative floor height. Classification selects the highest validation F1 across Gini and entropy, depths $\{3,6,10\}$ and leaf sizes $\{5,20\}$ for the tree, and the settings below for each SVM.
 
 The linear SVM search uses $\lambda\in\{10^{-4},10^{-3},10^{-2}\}$ and 20 or 40 epochs. Initial RFF candidates combine these settings with $D=128$ and $\gamma\in\{0.01,0.1\}$. An extended validation search uses $D=512$, 80 epochs, $\lambda\in\{10^{-4},10^{-3}\}$ and $\gamma\in\{0.001,0.003,0.01\}$. The final settings appear in Table~\ref{tab:config}. Search records remain in \texttt{tuning.csv}.
 
 Scikit-learn trees use the same criterion and stopping settings. SVM baselines use \texttt{SGDClassifier} with hinge loss, L2 regularization, $\texttt{alpha}=\lambda$, matched epochs, \texttt{tol=None} and seed 42. A \texttt{Pipeline} includes scaling and, where needed, RFF. Its default optimal learning schedule and lack of the same explicit projection mean that this is a matched-objective comparison, not an identical optimizer~\cite{sgd}.
 
-Two additional regression baselines predict the training mean (324,292.79 AZN) or median (210,000 AZN) for every held-out listing. They require no held-out statistics. The two regression trees use the same 45,063 training labels, features and size adjustment. The previous tree provides a fixed reference using all training rows, log price, depth 18 and at least 20 rows per leaf. Validation rows stay separate.
+The previous model is one tree of depth 18 with at least 20 rows per leaf, a unit size exponent and 54 price flags. The new NumPy and scikit-learn fits share the same 45,058 rows, adjustments and features. Two constant predictors use the full training mean (324,292.79 AZN) and median (210,000 AZN).
 
 \begin{table}[t]\centering\small
 \caption{Settings selected on validation data.}\label{tab:config}
 \begin{tabular}{@{}lp{4.6cm}@{}}\toprule
 Model & Settings\\\midrule
-Regression tree & MSE; depth 18; minimum leaf 20\\
+Regression trees & MSE, depth 14, minimum leaf 20\\
 Classification tree & Gini; depth 10; minimum leaf 5\\
 Linear SVM & $\lambda=0.01$; 40 epochs\\
 RFF SVM & $\lambda=0.0001$; 80 epochs; $\gamma=0.003$; $D=512$\\\bottomrule
@@ -184,12 +186,12 @@ We report RMSE, mean absolute error (MAE) and median absolute error in AZN. We a
 
 Three-fold cross-validation runs within the training partition using the fixed selected configurations. Each fold fits its own feature transforms, outlier limits, size adjustments, prediction bounds and price-tier threshold. We score every held-out row. Fold means and sample standard deviations are reported separately from the single test result. They describe variation within training data; they are neither test confidence intervals nor nested model-selection estimates.
 
-Validation ranks the candidates on all 9,668 rows, including 11 flagged labels. Earlier test results informed the outlier investigation and a large plot exposed the need to bound extrapolation. The test set is therefore a repeat evaluation. A future sample is needed for an independent estimate.
+We rank candidates on all 9,668 validation rows, including 11 flagged listings. Earlier test results prompted the investigation. This is a repeat evaluation. An independent estimate requires a new sample.
 
 \subsection{Correctness and repeatability}
-The built-in \texttt{--check} command covers tiny tree comparisons with scikit-learn, stopping parameters, refitting and class probabilities. SVM checks cover a hand-calculated update, repeatability and objective behaviour. Checks also cover missing areas, sparse groups, prediction bounds, the inverse size adjustment, preprocessing, metrics and the RFF kernel approximation. These checks passed in the recorded project workflow; they are finite sanity checks, not a proof of correctness for every input.
+The \texttt{--check} tests cover tiny trees, stopping rules, class probabilities, a manual SVM update, repeatability, metrics and kernel approximation. Price checks cover units, missing areas, sparse groups, price bounds and routing interleaved rows to the correct tree. Predictions stay the same when the price column is removed or replaced.
 
-The reported run uses Python 3.11.9, NumPy 1.26.4, pandas 2.2.2, matplotlib 3.8.4 and scikit-learn 1.4.2 on Windows. The latter four versions are pinned in \texttt{requirements.txt}. Transitive versions, including SciPy and threadpoolctl, are recorded in metadata but are not a complete environment lock. One BLAS thread is used. Fit and prediction times exclude shared cleaning and feature preparation; SVM timing includes its scaling and mapping. Timings are a single run and vary with hardware and load.
+The reported run uses Python 3.11.9, NumPy 1.26.4, pandas 2.2.2, matplotlib 3.8.4 and scikit-learn 1.4.2 on Windows. The latter four versions are pinned in \texttt{requirements.txt}. Transitive versions, including SciPy and threadpoolctl, are recorded in metadata but are not a complete environment lock. One BLAS thread is used. Times exclude shared preprocessing. They include the regression feature transforms and SVM scaling and mapping. Timings are a single run and vary with hardware and load.
 
 \section{Results}
 \subsection{Test metrics and training-fold variation}
@@ -199,12 +201,12 @@ Table~\ref{tab:classification} reports all classification models. The NumPy tree
 \caption{Classification on the fixed test partition. Times are seconds from one recorded run.}\label{tab:classification}
 \begin{tabular}{@{}lrrrrrr@{}}\toprule
 Model & Precision & Recall & F1 & ROC-AUC & Fit (s) & Predict (s)\\\midrule
-NumPy classification tree & 0.8966 & 0.9171 & 0.9068 & 0.9594 & 9.306 & 0.072\\
-scikit-learn classification tree & 0.8970 & 0.9171 & 0.9069 & 0.9593 & 2.275 & 0.012\\
-NumPy linear SVM & 0.8502 & 0.8604 & 0.8553 & 0.9320 & 2.187 & 0.036\\
-scikit-learn linear SVM & 0.8477 & 0.8612 & 0.8544 & 0.9322 & 1.378 & 0.044\\
-NumPy RFF SVM & 0.8237 & 0.8733 & 0.8478 & 0.9275 & 10.515 & 0.449\\
-scikit-learn RFF SVM & 0.8318 & 0.8548 & 0.8432 & 0.9276 & 9.350 & 0.601\\
+NumPy classification tree & 0.8966 & 0.9171 & 0.9068 & 0.9594 & 4.805 & 0.067\\
+scikit-learn classification tree & 0.8970 & 0.9171 & 0.9069 & 0.9593 & 1.053 & 0.010\\
+NumPy linear SVM & 0.8502 & 0.8604 & 0.8553 & 0.9320 & 1.545 & 0.034\\
+scikit-learn linear SVM & 0.8477 & 0.8612 & 0.8544 & 0.9322 & 1.222 & 0.029\\
+NumPy RFF SVM & 0.8237 & 0.8733 & 0.8478 & 0.9275 & 7.740 & 0.403\\
+scikit-learn RFF SVM & 0.8318 & 0.8548 & 0.8432 & 0.9276 & 6.213 & 0.375\\
 \bottomrule\end{tabular}
 \end{table*}
 
@@ -213,15 +215,15 @@ scikit-learn RFF SVM & 0.8318 & 0.8548 & 0.8432 & 0.9276 & 9.350 & 0.601\\
 \begin{tabular}{@{}lrrrrrr@{}}\toprule
 Model & RMSE (AZN) & MAE (AZN) & $R^2$ & log-RMSE & Fit (s) & Predict (s)\\\midrule
 \multicolumn{7}{@{}l}{\textit{Full test set (9,669 listings)}}\\
-Previous NumPy tree & 6,184,534 & 185,430 & 0.0105 & 0.4102 & --- & ---\\
-Updated NumPy tree & 6,166,233 & 171,226 & 0.0164 & 0.3788 & 12.727 & 0.082\\
-Updated scikit-learn tree & 6,166,412 & 171,609 & 0.0163 & 0.3790 & 1.574 & 0.016\\
+Previous NumPy tree & 6,166,233 & 171,226 & 0.0164 & 0.3788 & --- & ---\\
+Updated NumPy tree & 6,164,436 & 167,518 & 0.0169 & 0.3738 & 6.939 & 0.323\\
+Updated scikit-learn tree & 6,164,408 & 167,371 & 0.0169 & 0.3735 & 2.101 & 0.336\\
 Training mean & 6,218,064 & 318,741 & $-0.0002$ & 0.9249 & --- & ---\\
 Training median & 6,220,915 & 287,621 & $-0.0012$ & 0.8360 & --- & ---\\\midrule
-\multicolumn{7}{@{}l}{\textit{Sensitivity analysis (9,656 unflagged listings)}}\\
-Previous NumPy tree & 829,804 & 116,288 & 0.3759 & 0.3805 & --- & ---\\
-Updated NumPy tree & 646,095 & 99,325 & 0.6217 & 0.3365 & --- & ---\\
-Updated scikit-learn tree & 647,799 & 99,709 & 0.6197 & 0.3366 & --- & ---\\
+\multicolumn{7}{@{}l}{\textit{Sensitivity analysis (9,655 unflagged listings)}}\\
+Previous NumPy tree & 627,836 & 97,782 & 0.5809 & 0.3365 & --- & ---\\
+Updated NumPy tree & 653,361 & 96,261 & 0.5462 & 0.3355 & --- & ---\\
+Updated scikit-learn tree & 653,097 & 96,114 & 0.5465 & 0.3351 & --- & ---\\
 \bottomrule\end{tabular}
 \end{table*}
 
@@ -232,22 +234,22 @@ Model & Score\\\midrule
 NumPy linear SVM & $0.8563\pm0.0026$\\
 NumPy RFF SVM & $0.8390\pm0.0115$\\
 NumPy classification tree & $0.9042\pm0.0006$\\
-NumPy regression tree & $0.3621\pm0.0091$\\
+NumPy regression tree & $0.3684\pm0.0080$\\
 scikit-learn linear SVM & $0.8570\pm0.0028$\\
 scikit-learn RFF SVM & $0.8435\pm0.0028$\\
 scikit-learn classification tree & $0.9042\pm0.0004$\\
-scikit-learn regression tree & $0.3624\pm0.0084$\\
+scikit-learn regression tree & $0.3683\pm0.0078$\\
 \bottomrule\end{tabular}
 \end{table}
 
-Table~\ref{tab:regression} compares the two versions on the same rows. On the full test set, the updated tree reduces MAE by 7.7\% relative to the previous tree and 40.5\% relative to the training median. Half of its predictions are within 22,014 AZN of the asking price. The log-scale $R^2$ rises from 0.7588 to 0.7942.
+Table~\ref{tab:regression} compares both versions on identical rows. Across all 9,669 listings, MAE fell by 2.2\% and median absolute error fell from 22,014 to 20,611 AZN. The median absolute percentage error fell from 10.99\% to 10.35\%. The share of estimates within 20\% of the asking price rose from 71.40\% to 72.92\%.
 
-The second comparison excludes 13 test labels flagged by the training rule. On those same 9,656 remaining listings, RMSE falls by 22.1\%, MAE by 14.6\% and MSE from $6.89\times10^{11}$ to $4.17\times10^{11}$ AZN$^2$. These changes reflect the combined update. The difference between the two groups reflects their different price distributions.
+After setting aside the same 14 flagged listings for both models, MAE fell by 1.6\%, but RMSE rose by 4.1\%. MSE rose from $3.94\times10^{11}$ to $4.27\times10^{11}$ AZN$^2$. A few large misses can outweigh many small improvements when errors are squared.
 
-Table~\ref{tab:cv} summarizes the three training folds. The NumPy regression tree reaches mean log-RMSE of 0.3621 and price-scale $R^2$ of $0.6182\pm0.0719$. The classification tree shows little variation in F1. The two NumPy trees take longer to fit than their scikit-learn counterparts.
+Across three training folds (Table~\ref{tab:cv}), the NumPy price model achieved a mean log-RMSE of 0.3684 and a price-scale $R^2$ of $0.6277\pm0.0316$. The classification tree had little variation in F1. Both NumPy tree models took longer to fit than their scikit-learn counterparts.
 
 \subsection{Validation behaviour}
-Figure~\ref{fig:validation} shows why we use larger leaves for regression. At depth 18, a minimum of 5 listings per leaf yields training log-RMSE of 0.2864 and validation log-RMSE of 0.3583. With 20 listings, training error rises to 0.3267 and validation error falls to 0.3497. The previous tree scored 0.3814 on the same validation set.
+At depth 18 and minimum leaf size 20, adding room and floor ratios to the selected features raised validation RMSE from 326,029 to 326,473 AZN. We left them out. Depth 14 with 20 rows per leaf gave the lowest eligible RMSE (325,806 AZN). Validation MAE fell from 83,307 to 78,078 AZN and log-RMSE from 0.3497 to 0.3402. Figure~\ref{fig:validation} shows the log errors and classification F1.
 
 For classification, Gini at depth 10 and leaf 5 gives validation F1 0.9095. The best entropy candidate reaches 0.9036 at depth 10 and leaf 20. The selected linear and RFF SVMs reach validation F1 0.8577 and 0.8547. RFF does not improve this task over the selected linear model. The search changes feature dimension, bandwidth and epochs together, so it is not a controlled estimate of each factor's separate effect.
 
@@ -265,7 +267,7 @@ A separate 800-row, two-feature illustration studies standardized log area and r
 
 \begin{figure*}[t]\centering
 \includegraphics[width=\textwidth]{figures/training_and_predictions.png}
-\caption{Left: full-training SVM objectives by epoch, with a logarithmic vertical axis. Right: actual and predicted natural-log prices for the regression tree on test rows. Crosses mark the 13 labels flagged by the training rule.}\label{fig:objective}
+\caption{Left: full-training SVM objectives by epoch, with a logarithmic vertical axis. Right: actual and predicted natural-log prices for the regression tree on test rows. Crosses mark the 14 listings flagged by the training rule.}\label{fig:objective}
 \end{figure*}
 
 \section{Error Analysis and Limitations}
@@ -284,23 +286,23 @@ RFF SVM & 3,955 & 900 & 610 & 4,204\\\bottomrule
 
 For 531 test listings whose location appears fewer than 100 times in training, F1 falls to 0.7740 for the tree, 0.7101 for linear SVM and 0.4322 for RFF. Limited location coverage is therefore an important weakness, particularly for RFF. Group sizes and class balance differ, so small-group F1 should be interpreted with their counts rather than as a precise ranking of locations.
 
-\subsection{Checking the price rule}
-The rule separates cases for review without guessing replacement prices. For example, a 200 m$^2$ apartment listed at 600 million AZN and a 50 m$^2$ apartment listed at 60 million AZN both exceed their type's upper limit. The first alone accounts for 97.76\% of the updated tree's full squared error. This explains why full RMSE changes less than MAE. A flag is a reason to verify the listing, not proof of an incorrect price.
+\subsection{Price errors by property type}
+Two flats listed at 600 million and 60 million AZN exceed the unit price limit. A plot of 200,000 sot exceeds the area limit. The first flat alone accounts for 97.83\% of the new model's total squared error. These flags identify records for review. They cannot establish the correct price.
 
-Table~\ref{tab:errors} uses the training 90th percentile of 520,000 AZN. Median absolute error is much larger in the upper group. The lower group also contains unusual combinations of area and price. Its MAE rises slightly from 38,717 to 39,079 AZN despite a lower median error. The screen requires a known price, so its results describe a subset of historical labels.
+Table~\ref{tab:errors} shows why the screened RMSE increased. Land and commercial listings account for 96.56\% of the remaining squared error. Their MAE rose from 592,786 to 607,741 AZN. For apartments, MAE fell from 37,987 to 35,128 AZN and 83.28\% of estimates were within 20\% of the asking price.
 
 \begin{table}[t]\centering\small
-\caption{Updated NumPy tree on all test rows by price group. Absolute errors are in AZN.}\label{tab:errors}
+\caption{RMSE in AZN on unflagged listings. The first two rows show selected types. The last includes all types.}\label{tab:errors}
 \begin{tabular}{@{}lrrr@{}}\toprule
-Asking price & Rows & Mean abs. & Median abs.\\\midrule
-All & 9,669 & 171,226 & 22,014\\
-Above 520,000 & 994 & 1,324,522 & 199,163\\
-Up to 520,000 & 8,675 & 39,079 & 18,866\\\bottomrule
+Type & Rows & Previous & Updated\\\midrule
+Apartments & 7,314 & 93,948 & 86,012\\
+Land and commercial & 862 & 2,053,195 & 2,148,733\\
+All types & 9,655 & 627,836 & 653,361\\\bottomrule
 \end{tabular}
 \end{table}
 
 \subsection{Feature interpretation}
-For the size-adjusted target, longitude (0.2958) and latitude (0.2314) contribute more split importance than area (0.0489). The separate size adjustment already uses area, so split importance alone understates its role. Area has the largest importance in the classification tree (0.5796). Classification also uses longitude (0.1421), land area (0.0779) and latitude (0.0719). The linear SVM's largest positive standardized weights include rooms (1.1788), area (0.8149) and the new-building category (0.4044). The land category has weight $-0.4798$.
+Distance to the training median coordinates (0.3647) and the north minus east coordinate (0.1602) have the highest combined regression importances. Area also enters through the size adjustment. Area has the largest importance in the classification tree (0.5796). Classification also uses longitude (0.1421), land area (0.0779) and latitude (0.0719). The linear SVM's largest positive standardized weights include rooms (1.1788), area (0.8149) and the new-building category (0.4044). The land category has weight $-0.4798$.
 
 These associations match the models' use of size, location and property type. They are conditional on encoding and scaling and are not causal explanations. Correlated features can share importance, and impurity importance can favour features with more candidate split points. The full ranked plots are stored in \texttt{feature\_effects.png}.
 
@@ -315,13 +317,13 @@ From the repository root, install \texttt{requirements.txt}, place the source CS
 python -m src.run\_all --check\\
 python -m src.run\_all --data data/house\_sale.csv
 \end{quote}
-The second command writes the full metrics, the two comparisons in \texttt{regression\_audit.csv} and the figures under \texttt{report/figures/}. The data download instructions remain in \texttt{data/README.md}. Raw listings are not included in the submission archive. Metadata records the dataset SHA-256, seed, feature count, software versions and selected configurations. Tables here use the stored full-run results; timings may change on a repeat run. Compile this source from the \texttt{report} directory with \texttt{tectonic report.tex} after generating figures.
+The second command writes the full metrics, the comparisons by type in \texttt{regression\_audit.csv} and the figures under \texttt{report/figures/}. The data download instructions remain in \texttt{data/README.md}. Raw listings are not included in the submission archive. Metadata records the dataset SHA-256, seed, feature count, software versions and selected configurations. Tables here use the stored full-run results; timings may change on a repeat run. Compile this source from the \texttt{report} directory with \texttt{tectonic report.tex} after generating figures.
 
 The assigned responsibilities are data preparation, leakage checks and pipeline integration for Yagub Khalilli; tree implementation review, baseline checks and error analysis for Ruslan Sadigov; and SVM/RFF review, metrics and cross-validation for Elmir Esgerov. All members share code review, report review and defence preparation. This allocation describes ownership, not a verified record of individual completed contributions. The final \texttt{contribution\_report.md} and repository history should record the work each member actually completes.
 
 \balance
 \section{Conclusion}
-The classification tree reaches test F1 of 0.9068. For price prediction, the updated tree reduces mean absolute error by 14,204 AZN across all test listings. The separate comparison on unflagged listings confirms that both versions were evaluated on the same rows. We would next check the flagged prices against independent records and test the fixed procedure on listings from a later period.
+The new trees reduced validation RMSE by 9.8\% and full-test MAE by 3,708 AZN. Classification F1 reached 0.9068. Apartment estimates improved, but land and commercial prices remain difficult. We would next verify flagged records and test on newer listings.
 
 \begin{thebibliography}{9}
 \raggedright
